@@ -15,6 +15,7 @@ import { MAINTAIN_DEFAULTS, resolveMaintainConfig } from './maintain.js';
 import { RULE_DEFAULTS, resolveRuleConfig } from './rules.js';
 import { INJECT_DEFAULTS, resolveInjectConfig } from './inject.js';
 import { PERSONA_DEFAULTS, resolvePersonaConfig } from './persona.js';
+import { KEEPS_DEFAULTS, resolveKeepsConfig } from './keeps.js';
 
 export const DEFAULT_CONFIG = {
   enabled: true,
@@ -51,7 +52,9 @@ export const DEFAULT_CONFIG = {
   /** 注入：把规则层筛出来的几条挂进每轮的系统提示。字段见 inject.js。 */
   inject: { ...INJECT_DEFAULTS },
   /** 人设层：读 `<dataDir>/persona.md`，每轮挂进系统提示。字段见 persona.js。 */
-  persona: { ...PERSONA_DEFAULTS }
+  persona: { ...PERSONA_DEFAULTS },
+  /** 保留层：值得的事件连原件一起留。字段说明见 keeps.js 的 KEEPS_DEFAULTS。 */
+  keeps: { ...KEEPS_DEFAULTS }
 };
 
 function str(value, fallback) {
@@ -90,6 +93,7 @@ export function resolveConfig(input = {}) {
   const rules = section(file, 'rules');
   const inject = section(file, 'inject');
   const persona = section(file, 'persona');
+  const keeps = section(file, 'keeps');
 
   const dshHome = str(archive.dshHome, '') !== '' ? archive.dshHome : (str(env.DSH_HOME, '') || join(home, '.dsh'));
 
@@ -115,7 +119,8 @@ export function resolveConfig(input = {}) {
     maintain: resolveMaintainConfig(maintain),
     rules: resolveRuleConfig(rules),
     inject: resolveInjectConfig(inject),
-    persona: resolvePersonaConfig(persona)
+    persona: resolvePersonaConfig(persona),
+    keeps: resolveKeepsConfig(keeps)
   };
 }
 

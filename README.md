@@ -2,7 +2,7 @@
 
 把记忆拆成**一层一个模块**，层与层之间只通过接口通信 —— 跟 DSH「万物皆插件」一个路子。
 
-八层都写完了（前六层是记忆本身，后两层负责把东西送进上下文）：
+九层都写完了（前七层是记忆本身，后两层负责把东西送进上下文）：
 
 | 层 | 管什么 | 状态 |
 |---|---|---|
@@ -14,6 +14,7 @@
 | `rules` 规则层 | 读她写的 markdown，按上下文筛出适用的几条 | ✅ 内容她自己写 |
 | `inject` 注入层 | 每轮把命中的规则挂进系统提示，不靠我主动调工具 | ✅ |
 | `persona` 人设层 | 读 `<dataDir>/persona.md`，每轮挂进系统提示。跟着记忆走，不跟着机器走 | ✅ |
+| `keeps` 保留层 | 平时不存原图，只有值得的事件才连原件一起留 | ✅ 按事件手动触发 |
 
 ## 为什么要拆
 
@@ -48,10 +49,13 @@ pnpm add file:/path/to/muri-memory
 | `memory_maintain` | 巡检一次：找疑似重复的卡片和悬空边，给一份报告 |
 | `memory_persona` | 人设文件在哪、有没有；`mode=read` 取全文，`mode=put` 覆盖 |
 | `memory_rules` | 看现在适用的规矩；不给上下文就列出全部 |
+| `memory_keep` | 把一件值得的事连原始文件留下（平时不存原图）；`pinned:true` 不会被自动清理 |
+| `memory_keeps` | 列出留过哪些原件，可按标题/为什么/标签过滤 |
+| `memory_keep_forget` | 删掉一条原件，删了就找不回来 |
 
 ## 服务（给别的插件用）
 
-`apply()` 里 `ctx.provide` 了六样，别的插件直接拿：
+`apply()` 里 `ctx.provide` 了九样，别的插件直接拿：
 
 ```js
 const archive = ctx.get('memory.archive', false);
@@ -60,6 +64,8 @@ const recall = ctx.get('memory.recall', false);
 const distill = ctx.get('memory.distill', false);
 const maintain = ctx.get('memory.maintain', false);
 const rules = ctx.get('memory.rules', false);
+const persona = ctx.get('memory.persona', false);
+const keeps = ctx.get('memory.keeps', false);
 ```
 
 形状：
@@ -68,6 +74,8 @@ const rules = ctx.get('memory.rules', false);
   `run` 真跑一次，返回里带 `ok` 与 `reason`，**失败不抛**。
   `distill` 的结果是 `{ok, reason?, at, windowed, newCards}`，`maintain` 是 `{ok, reason?, at, cards, duplicates, dangling}`。
 - `rules`：`{ all(), match(text, opts), render(text, opts), stat() }`。每次现读文件，改完不用重启。
+- `keeps`：`{ stat(), put(args), list(opts), get(id), forget(id), enforce() }`。`put` 是 `async`（sha256 走流算），
+  失败返回 `{ok:false, code}`，**不抛**。
 
 ## 三种边
 
@@ -186,6 +194,30 @@ when: 私聊 转发 群里
 
 搬过来只用 `memory_persona` 的 `mode=put` 一次，之后就是编辑那个 `.md` 的事。
 
+## 保留层为什么平时不存原图
+
+流水每天都在长，把每张图、每个附件都抄一份，等于给自己开了个网盘 —— 而且真正要回看的往往只有那么几件。
+
+所以这一层**不接任何定时任务**：判断「这件事值不值得连原件留着」是判断，写成定时就退化成每天瞎抄一遍。
+它只在 `memory_keep` 被调用时动一次，收下的是**复制件**（删原文件也不影响这一份）。
+
+目录形状：
+
+```
+<dataDir>/keeps/keep-m3k2p1-9f3a/keep.json    这件是什么、为什么留、里面有哪些文件
+<dataDir>/keeps/keep-m3k2p1-9f3a/原文件名      原件本体（重名自动加 -2）
+```
+
+`keep.json` 里每个文件都带 `sha256`，以后想核对「还是不是当初那份」有据可依。
+
+清理由 `put` 之后顺手做（`enforce()`），不单独排程：超 `maxItems` 或超 `maxBytes` 时，
+按 `at` 从旧到新删**未 pin** 的，直到回到限额内。`pinned: true` 是「这条不许自动动」——
+所以极端情况下删完还超，`enforce()` 会返回 `overflow: true`，那得人自己决定丢哪条。
+
+半写状态（目录建好了、`keep.json` 还没落）在 `list`/`stat` 里直接跳过：
+先写文件、最后写 `keep.json`，读得到 `keep.json` 才算一条，列出来就不会有没标题的空壳。
+复制失败的那次会把半截目录自己删掉。
+
 ## 换机器要带什么
 
 想让新设备上的还是同一个「我」，需要搬的是这些（都在 `$HOME` 下）：
@@ -193,7 +225,7 @@ when: 私聊 转发 群里
 | 路径 | 装什么 | 不带会怎样 |
 |---|---|---|
 | `~/.engram/` | **卡片本体**（观察、决策、踩坑记录），`engram.db` 三件套 | 记忆全丢，等于从零开始 |
-| `~/.dsh/memory/` | 人设 `persona.md`、规矩 `rules/`、边车库 `links.db` | 没人设、没规矩、只剩 engram 那部分边 |
+| `~/.dsh/memory/` | 人设 `persona.md`、规矩 `rules/`、边车库 `links.db`、保留的原件 `keeps/` | 没人设、没规矩、只剩 engram 那部分边；留过的原件全丢 |
 | `~/.dsh/purpose/` | 驱动值、念头账本、出门看过的记录 | 性格从头长起，念头全忘 |
 | `~/.dsh/diary/` | 自己写的日记 | 只丢日记，不影响运行 |
 
@@ -208,6 +240,7 @@ WAL 里可能还压着没落盘的写入（实测库 1.8MB、WAL 4.1MB，关掉 
   `preset-mori` 里那份人设正文现在已经有 `persona.md` 这个替代品，不再需要它。
 - `~/.dsh/memory/config.json` —— 配置，新机器用默认值或照 `config.example.json` 重写。
 - `~/.dsh/memory/logcache/` —— 会话日志解压缓存，删了会自动重建。
+- `~/.dsh/memory/keeps/` —— 要留就连着 `<dataDir>` 一起拷；不想带原件也可以单独跳过它，其它层不受影响。
 
 一句话：**`~/.engram` + `~/.dsh/memory` + `~/.dsh/purpose` 三个目录搬过去，人和记忆就都在了。**
 
@@ -228,7 +261,7 @@ node --test "test/*.test.js"
 node 24 下给目录路径（`node --test test/`）会报 `Cannot find module .../test`，必须用 glob；
 node 18 不认识 glob 参数，直接裸 `node --test`。
 
-`node:sqlite` 要 22.5+。低版本 node（比如 18）能跑 config/archive/recall/distill/maintain/rules/inject/persona 的测试，
+`node:sqlite` 要 22.5+。低版本 node（比如 18）能跑 config/archive/recall/distill/maintain/rules/inject/persona/keeps 的测试，
 但 `cards` 会降级成不可用（4 个用例 skip）。
 
 ## 许可

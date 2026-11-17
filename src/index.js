@@ -1,7 +1,7 @@
 /**
  * muri-memory —— 把记忆拆成一层一个模块。
  *
- * 八层：
+ * 九层：
  *   archive  原始流水：会话日志 / QQ 台账 / 日记，只读，谁都能查
  *   cards    提炼出来的卡片：本体读 engram，边存在自己的 links.db
  *   recall   检索：给 agent 用的查询入口，返回结果 + 还能往哪走
@@ -10,8 +10,9 @@
  *   rules    规则：读她写的 markdown，按上下文筛出适用的几条
  *   inject   注入：每轮把命中的规则挂进系统提示，不靠我主动调工具
  *   persona  人设：读 <dataDir>/persona.md，每轮挂进系统提示（跟着记忆走，不跟着机器走）
+ *   keeps    保留：平时不存原图，只有值得的事件才连原件一起留
  *
- * 前六层是记忆本身，后两层负责把东西送进上下文。
+ * 前七层是记忆本身，后两层负责把东西送进上下文。
  *
  * 层与层之间只通过接口通信：下面用 ctx.provide 把这几个服务挂出去，
  * 别的插件想用就 ctx.get('memory.archive') 之类，不必知道内部怎么实现。
@@ -27,6 +28,7 @@ import { createDistill } from './distill.js';
 import { createMaintain } from './maintain.js';
 import { createRules } from './rules.js';
 import { PERSONA_SECTION_NAME, PERSONA_SECTION_ORDER, createPersona } from './persona.js';
+import { createKeeps } from './keeps.js';
 import { RULE_SECTION_NAME, RULE_SECTION_ORDER, recentMessageText } from './inject.js';
 import { registerMemoryTools } from './tools.js';
 
@@ -100,6 +102,15 @@ export async function apply(ctx) {
   // 从 profile 配置里搬出来，存成 `<dataDir>/persona.md`：记忆能带走，人设就跟着走。
   const persona = createPersona({ dataDir: config.dataDir, config: config.persona, log });
 
+  // ---- 保留层 -------------------------------------------------------------
+  // 不接定时任务：判断「哪件事值得连原件留着」是判断，写成定时就是每天瞎抄一遍。
+  // 收拾旧账放在 put 之后顺手做一次，不用再单独排程。
+  const keeps = createKeeps({
+    dir: config.keeps.dir !== '' ? config.keeps.dir : join(config.dataDir, 'keeps'),
+    config: config.keeps,
+    log
+  });
+
   // 对外只暴露这几件事，别的插件不用知道内部结构。
   ctx.provide('memory.archive', archive);
   ctx.provide('memory.cards', cards);
@@ -108,6 +119,7 @@ export async function apply(ctx) {
   ctx.provide('memory.maintain', maintain);
   ctx.provide('memory.rules', rules);
   ctx.provide('memory.persona', persona);
+  ctx.provide('memory.keeps', keeps);
 
   const service = {
     stat() {
@@ -118,6 +130,7 @@ export async function apply(ctx) {
         maintain: maintain.status(config.maintain),
         rules: rules.stat(),
         persona: persona.stat(),
+        keeps: keeps.stat(),
         dataDir: config.dataDir
       };
     },
@@ -164,6 +177,18 @@ export async function apply(ctx) {
     },
     personaPut(text) {
       return persona.put(text);
+    },
+    keep(args) {
+      return keeps.put(args);
+    },
+    keepList(args) {
+      return keeps.list(args);
+    },
+    keepGet(id) {
+      return keeps.get(id);
+    },
+    keepForget(id) {
+      return keeps.forget(id);
     }
   };
 

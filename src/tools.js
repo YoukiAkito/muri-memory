@@ -1,7 +1,7 @@
 /**
  * 面向模型的工具。
  *
- *   memory_stat     三层现在各有什么，能不能用
+ *   memory_stat     各层现在各有什么，能不能用
  *   memory_scan     翻原始流水（会话日志 / QQ 台账 / 日记）—— 档案层
  *   memory_recall   按意思找卡片，顺带告诉你还能往哪走 —— 检索层
  *   memory_card     取一张卡片的全文
@@ -10,6 +10,9 @@
  *   memory_maintain 巡检一次（找重复卡片、悬空边），只看报告
  *   memory_rules    看现在适用的规矩 / 列出全部规矩
  *   memory_persona  看人设文件在哪、有没有；read 取全文，put 覆盖
+ *   memory_keep     把这次事件的原始文件留下来（平时不存原图）
+ *   memory_keeps    列出留过哪些原件
+ *   memory_keep_forget 删掉一条原件
  *
  * 工具注册在每个 root agent 的 scope 上，跟 muri-purpose 一致。
  */
@@ -24,6 +27,74 @@ const ERROR_SCHEMA = {
     message: { type: 'string', required: true }
   }
 };
+
+const KEEP_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    item: { type: 'object' },
+    code: { type: 'string' },
+    message: { type: 'string' }
+  }
+};
+
+const KEEPS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    count: { type: 'integer', required: true },
+    items: { type: 'string', required: true }
+  }
+};
+
+const KEEP_FORGET_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    removed: { type: 'integer' },
+    code: { type: 'string' },
+    message: { type: 'string' }
+  }
+};
+
+/** 把字节数说成人话，列表里一眼能看出这条占多大。 */
+function formatBytes(bytes) {
+  const num = typeof bytes === 'number' && Number.isFinite(bytes) ? bytes : 0;
+  if (num < 1024) return `${num}B`;
+  if (num < 1024 ** 2) return `${(num / 1024).toFixed(1)}KB`;
+  if (num < 1024 ** 3) return `${(num / 1024 ** 2).toFixed(1)}MB`;
+  return `${(num / 1024 ** 3).toFixed(2)}GB`;
+}
+
+/** 一条原件压成一行：id 标题 / 为什么 / 文件数 / 大小 / pinned。 */
+function formatKeep(item) {
+  const files = Array.isArray(item.files) ? item.files.length : 0;
+  const why = typeof item.why === 'string' && item.why !== '' ? item.why : '（没写为什么）';
+  return `${item.id} ${item.title} / 为什么：${why} / 文件数 ${files} / ${formatBytes(item.bytes)}${item.pinned === true ? ' / pinned' : ''}`;
+}
+
+/** put 的失败码翻成人话；带了 path 就说清楚是哪个文件。 */
+function keepErrorMessage(code, path) {
+  const where = typeof path === 'string' && path !== '' ? `（${path}）` : '';
+  switch (code) {
+    case 'bad_title':
+      return 'title 不能为空，一句话说清这是什么。';
+    case 'no_files':
+      return 'files 不能为空，至少给一个文件路径。';
+    case 'file_missing':
+      return `找不到这个文件，或者它不是普通文件${where}。`;
+    case 'file_too_big':
+      return `这个文件超过单次上限${where}。`;
+    case 'copy_failed':
+      return `复制失败${where}。`;
+    case 'write_failed':
+      return `写不进去${where}。`;
+    default:
+      return `没收成：${code}`;
+  }
+}
 
 function renderValue(_args, value) {
   return [{ type: 'text', text: JSON.stringify(value) }];
@@ -49,6 +120,7 @@ const STAT_SCHEMA = {
     maintain: { type: 'string', required: true },
     rules: { type: 'string', required: true },
     persona: { type: 'string', required: true },
+    keeps: { type: 'string', required: true },
     dataDir: { type: 'string', required: true }
   }
 };
@@ -168,7 +240,7 @@ export function registerMemoryTools(agentCtx, agent, service) {
 
   add(defineTool({
     name: 'memory_stat',
-    description: '看一眼记忆系统三层的现状：档案层有多少可扫的会话/QQ 台账/日记，卡片层能不能连上 engram，边车库里有几条关系。想确认它有没有正常工作时用。',
+    description: '看一眼各层的现状：档案层有多少可扫的会话/QQ 台账/日记，卡片层能不能连上 engram，边车库里有几条关系。想确认它有没有正常工作时用。',
     parameters: {},
     output: { schema: { oneOf: [STAT_SCHEMA, ERROR_SCHEMA] }, render: renderValue },
     async execute(_args, exec) {
@@ -181,6 +253,7 @@ export function registerMemoryTools(agentCtx, agent, service) {
         maintain: JSON.stringify(snapshot.maintain ?? {}),
         rules: JSON.stringify(snapshot.rules ?? {}),
         persona: JSON.stringify(snapshot.persona ?? {}),
+        keeps: JSON.stringify(snapshot.keeps ?? {}),
         dataDir: snapshot.dataDir
       };
     },
@@ -389,6 +462,84 @@ export function registerMemoryTools(agentCtx, agent, service) {
       return status;
     },
     presentCall: () => ({ type: 'text', text: '看人设文件' })
+  }));
+
+  add(defineTool({
+    name: 'memory_keep',
+    description: '把一件值得记住的事连原始文件一起留下。平时不存原图——只有「这件事值得记，而且原始文件本身有留存价值」时才用：听到的歌、拍到的截图、写好的一段东西。文件会复制进保留目录，之后删原文件也不影响这一份。pinned:true 的条目不会被自动清理。',
+    parameters: {
+      title: { type: 'string', required: true, description: '这件是什么，一句话。' },
+      why: { type: 'string', description: '为什么值得留，一句话。' },
+      files: { type: 'array', items: { type: 'string' }, description: '要留的文件的绝对路径。单个文件超过上限会整条拒收。' },
+      source: { type: 'string', description: '从哪来的：会话 id、群名、网址都行。' },
+      pinned: { type: 'boolean', description: 'true=这条不许自动清理。' },
+      tags: { type: 'array', items: { type: 'string' }, description: '几个关键词，方便以后 list 过滤。' }
+    },
+    output: { schema: { oneOf: [KEEP_SCHEMA, ERROR_SCHEMA] }, render: renderValue },
+    async execute(args, exec) {
+      if (exec.agent !== agent) return internalError();
+      const files = Array.isArray(args['files']) ? args['files'] : [];
+      const result = await service.keep({
+        title: typeof args['title'] === 'string' ? args['title'] : '',
+        why: typeof args['why'] === 'string' ? args['why'] : '',
+        files,
+        source: typeof args['source'] === 'string' ? args['source'] : '',
+        pinned: args['pinned'] === true,
+        tags: Array.isArray(args['tags']) ? args['tags'] : []
+      });
+      if (result.ok !== true) {
+        const code = typeof result.code === 'string' ? result.code : 'unknown';
+        return { ok: false, code, message: keepErrorMessage(code, result.path) };
+      }
+      return { ok: true, item: result.item };
+    },
+    presentCall: () => ({ type: 'text', text: '留下原件' })
+  }));
+
+  add(defineTool({
+    name: 'memory_keeps',
+    description: '列出留过哪些原件（最近的在前）。给 query 就在标题/为什么/标签里做子串匹配。只读，不动文件。',
+    parameters: {
+      limit: { type: 'integer', description: '最多几条，默认 50。' },
+      query: { type: 'string', description: '按标题 / 为什么 / 标签过滤，不区分大小写。' }
+    },
+    output: { schema: { oneOf: [KEEPS_SCHEMA, ERROR_SCHEMA] }, render: renderValue },
+    async execute(args, exec) {
+      if (exec.agent !== agent) return internalError();
+      const items = service.keepList({
+        limit: clampInt(args['limit'], 50, 1, 500),
+        query: typeof args['query'] === 'string' ? args['query'].trim() : ''
+      });
+      return {
+        count: items.length,
+        items: items.length === 0 ? '（还没留过原件）' : items.map(formatKeep).join('\n')
+      };
+    },
+    presentCall: () => ({ type: 'text', text: '列出留过的原件' })
+  }));
+
+  add(defineTool({
+    name: 'memory_keep_forget',
+    description: '删掉一条保留的原件（整个目录一起删）。删了就找不回来，除非另有备份——除非她明确要删，否则先问一句。',
+    parameters: {
+      id: { type: 'string', required: true, description: '条目 id，形如 keep-m3k2p1-9f3a。' }
+    },
+    output: { schema: { oneOf: [KEEP_FORGET_SCHEMA, ERROR_SCHEMA] }, render: renderValue },
+    async execute(args, exec) {
+      if (exec.agent !== agent) return internalError();
+      const id = typeof args['id'] === 'string' ? args['id'].trim() : '';
+      if (id === '') return { code: 'invalid_args', message: 'id 不能为空。' };
+      const result = service.keepForget(id);
+      if (result.ok !== true) {
+        return {
+          ok: false,
+          code: typeof result.code === 'string' ? result.code : 'unknown',
+          message: result.code === 'not_found' ? `没有这条原件：${id}` : `删不掉：${id}`
+        };
+      }
+      return { ok: true, removed: Number.isFinite(result.removed) ? result.removed : 0 };
+    },
+    presentCall: () => ({ type: 'text', text: '删掉一条原件' })
   }));
 
   add(defineTool({
