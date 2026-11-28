@@ -52,10 +52,14 @@ pnpm add file:/path/to/muri-memory
 | `memory_keep` | 把一件值得的事连原始文件留下（平时不存原图）；`pinned:true` 不会被自动清理 |
 | `memory_keeps` | 列出留过哪些原件，可按标题/为什么/标签过滤 |
 | `memory_keep_forget` | 删掉一条原件，删了就找不回来 |
+| `memory_media_similar` | 按图找图：给张图的路径，找出库里最像的几张 |
+| `memory_media_index` | 把一批图算向量入库（CLIP 512 维 int8，一张约 0.11 秒） |
+| `memory_media_stat` | 媒体库有多少张、占多少字节 |
+| `memory_media_forget` | 从媒体库删一张（只删向量，不动原文件） |
 
 ## 服务（给别的插件用）
 
-`apply()` 里 `ctx.provide` 了九样，别的插件直接拿：
+`apply()` 里 `ctx.provide` 了十样，别的插件直接拿：
 
 ```js
 const archive = ctx.get('memory.archive', false);
@@ -66,6 +70,7 @@ const maintain = ctx.get('memory.maintain', false);
 const rules = ctx.get('memory.rules', false);
 const persona = ctx.get('memory.persona', false);
 const keeps = ctx.get('memory.keeps', false);
+const media = ctx.get('memory.media', false);
 ```
 
 形状：
@@ -76,6 +81,8 @@ const keeps = ctx.get('memory.keeps', false);
 - `rules`：`{ all(), match(text, opts), render(text, opts), stat() }`。每次现读文件，改完不用重启。
 - `keeps`：`{ stat(), put(args), list(opts), get(id), forget(id), enforce() }`。`put` 是 `async`（sha256 走流算），
   失败返回 `{ok:false, code}`，**不抛**。
+- `media`：`{ available, open(), has(sha256), put(item), similar(vector, opts), get(q), forget(sha256), stat(), close() }`。
+  存的是 512 维 int8 向量，一张 512 字节；算向量在 Python 那边做（`scripts/embed.py`），这一层只管存取。
 
 ## 三种边
 
@@ -218,6 +225,32 @@ when: 私聊 转发 群里
 先写文件、最后写 `keep.json`，读得到 `keep.json` 才算一条，列出来就不会有没标题的空壳。
 复制失败的那次会把半截目录自己删掉。
 
+## 媒体层为什么只存向量
+
+图片、动图、视频占了聊天记录的大头，但把它们原样抄进记忆库等于给自己开了个网盘。
+真正要留的是「这张图长什么样」，不是那几十万个像素 —— CLIP 把一张图压成 512 个数，
+量化成 int8 之后正好 512 字节，一千张图才 0.5MB。
+
+**算向量不在插件里做。** 宿主是 Electron 的 node，加载 onnxruntime 会报
+`code signature ... different Team IDs`（sharp 也一样），这条路上唯一能跑的是独立 Python。
+所以 `scripts/embed.py` 负责建模、下权重、算向量、读写 `media.db`，插件只负责查。
+
+```
+python scripts/embed.py setup             # 建 venv、下模型（85MB，走 hf-mirror）
+python scripts/embed.py index <目录>       # 批量入库，已入过的按 sha256 跳过
+python scripts/embed.py similar <图>       # 按图找最像的
+python scripts/embed.py stat              # 库里有多少张
+```
+
+实测：模型加载 0.6 秒，之后 **0.11 秒一张**（4 线程最快），进程峰值 161MB。
+完全一样的两张图相似度 1.000，同一只猫的不同画法 0.91~0.94 —— 所以默认门槛放在 0.86。
+
+`media.db` 一张表：`path / sha256 / width / height / vec / source / note / at`。
+`sha256` 唯一，同一个文件换个名字再入库不会重复算。
+
+**为什么不跟 keeps 合并**：keeps 是「这件事值得留，把原件也留着」，media 是「这张图长什么样，
+存个指纹」。前者是内容，后者是索引，硬凑一起会让 keeps 变成图床。
+
 ## 换机器要带什么
 
 想让新设备上的还是同一个「我」，需要搬的是这些（都在 `$HOME` 下）：
@@ -225,7 +258,7 @@ when: 私聊 转发 群里
 | 路径 | 装什么 | 不带会怎样 |
 |---|---|---|
 | `~/.engram/` | **卡片本体**（观察、决策、踩坑记录），`engram.db` 三件套 | 记忆全丢，等于从零开始 |
-| `~/.dsh/memory/` | 人设 `persona.md`、规矩 `rules/`、边车库 `links.db`、保留的原件 `keeps/` | 没人设、没规矩、只剩 engram 那部分边；留过的原件全丢 |
+| `~/.dsh/memory/` | 人设 `persona.md`、规矩 `rules/`、边车库 `links.db`、保留的原件 `keeps/`、媒体库 `media.db`、CLIP 模型 `clip/` 与 `clipvenv/` | 没人设、没规矩、只剩 engram 那部分边；留过的原件、算过的图片向量全丢 |
 | `~/.dsh/purpose/` | 驱动值、念头账本、出门看过的记录 | 性格从头长起，念头全忘 |
 | `~/.dsh/diary/` | 自己写的日记 | 只丢日记，不影响运行 |
 

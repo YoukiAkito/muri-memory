@@ -18,6 +18,10 @@
  */
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { toIso } from './util.js';
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const ERROR_SCHEMA = {
   type: 'object',
@@ -49,6 +53,58 @@ const KEEPS_SCHEMA = {
 };
 
 const KEEP_FORGET_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    removed: { type: 'integer' },
+    code: { type: 'string' },
+    message: { type: 'string' }
+  }
+};
+
+const MEDIA_SIMILAR_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    count: { type: 'integer', required: true },
+    items: { type: 'string', required: true },
+    code: { type: 'string' },
+    message: { type: 'string' }
+  }
+};
+
+const MEDIA_INDEX_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    added: { type: 'integer' },
+    skipped: { type: 'integer' },
+    failed: { type: 'integer' },
+    db: { type: 'string' },
+    code: { type: 'string' },
+    message: { type: 'string' }
+  }
+};
+
+const MEDIA_STAT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean', required: true },
+    count: { type: 'integer' },
+    bytes: { type: 'integer' },
+    vecBytes: { type: 'integer' },
+    db: { type: 'string' },
+    note: { type: 'string' },
+    code: { type: 'string' },
+    message: { type: 'string' }
+  }
+};
+
+const MEDIA_FORGET_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
@@ -121,6 +177,7 @@ const STAT_SCHEMA = {
     rules: { type: 'string', required: true },
     persona: { type: 'string', required: true },
     keeps: { type: 'string', required: true },
+    media: { type: 'string', required: true },
     dataDir: { type: 'string', required: true }
   }
 };
@@ -238,6 +295,47 @@ export function registerMemoryTools(agentCtx, agent, service) {
     disposers.push(agentCtx.tools.register(definition));
   };
 
+  /**
+   * 调仓库里那个 Python 脚本。算向量只能在 Python 里做——
+   * 宿主是 Electron 的 node，加载 onnxruntime 会报签名 Team ID 冲突。
+   */
+  const mediaCall = (sub, args) => {
+    const script = fileURLToPath(new URL('../scripts/embed.py', import.meta.url));
+    const candidates = [
+      process.env.DSH_CLIP_PYTHON,
+      join(process.env.HOME ?? '', '.dsh', 'memory', 'clipvenv', 'bin', 'python'),
+      '/opt/homebrew/bin/python3.12',
+      '/usr/bin/python3'
+    ].filter((each) => typeof each === 'string' && each !== '');
+    const python = candidates.find((each) => existsSync(each));
+    if (!python) {
+      return Promise.resolve({ ok: false, code: 'no_python', message: '找不到能跑 CLIP 的 Python。' });
+    }
+    const argv = [script, sub];
+    if (sub === 'index' || sub === 'similar' || sub === 'embed') argv.push(args.path);
+    if (sub === 'index') {
+      if (Number(args.limit) > 0) argv.push('--limit', String(Math.trunc(Number(args.limit))));
+      if (typeof args.source === 'string' && args.source !== '') argv.push('--source', args.source);
+    }
+    if (sub === 'similar') {
+      if (Number(args.limit) > 0) argv.push('--limit', String(Math.trunc(Number(args.limit))));
+      if (Number.isFinite(Number(args.threshold))) argv.push('--threshold', String(Number(args.threshold)));
+    }
+    return new Promise((resolve) => {
+      execFile(python, argv, { timeout: 600_000, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
+        if (error) {
+          resolve({ ok: false, code: 'script_failed', message: String(stderr || error.message).slice(0, 600) });
+          return;
+        }
+        try {
+          resolve(JSON.parse(String(stdout).trim().split('\n').pop()));
+        } catch {
+          resolve({ ok: false, code: 'bad_output', message: String(stdout).slice(0, 600) });
+        }
+      });
+    });
+  };
+
   add(defineTool({
     name: 'memory_stat',
     description: '看一眼各层的现状：档案层有多少可扫的会话/QQ 台账/日记，卡片层能不能连上 engram，边车库里有几条关系。想确认它有没有正常工作时用。',
@@ -254,6 +352,7 @@ export function registerMemoryTools(agentCtx, agent, service) {
         rules: JSON.stringify(snapshot.rules ?? {}),
         persona: JSON.stringify(snapshot.persona ?? {}),
         keeps: JSON.stringify(snapshot.keeps ?? {}),
+        media: JSON.stringify(snapshot.media ?? {}),
         dataDir: snapshot.dataDir
       };
     },
@@ -540,6 +639,80 @@ export function registerMemoryTools(agentCtx, agent, service) {
       return { ok: true, removed: Number.isFinite(result.removed) ? result.removed : 0 };
     },
     presentCall: () => ({ type: 'text', text: '删掉一条原件' })
+  }));
+
+  // ---- 媒体层 -------------------------------------------------------------
+  add(defineTool({
+    name: 'memory_media_similar',
+    description: '按图找图：给一张图的路径，算它的 CLIP 向量，找出库里最像的几张。判重、找同款、看这张以前见过没有时用。',
+    parameters: {
+      path: { type: 'string', required: true, description: '本地图片路径。' },
+      limit: { type: 'integer', description: '最多返回几张，默认 10。' },
+      threshold: { type: 'number', description: '相似度门槛 0~1，默认 0.86。同图会到 1.000。' }
+    },
+    output: { schema: { oneOf: [MEDIA_SIMILAR_SCHEMA, ERROR_SCHEMA] }, render: renderValue },
+    async execute(args, exec) {
+      if (exec.agent !== agent) return internalError();
+      const path = typeof args['path'] === 'string' ? args['path'].trim() : '';
+      if (path === '') return { code: 'invalid_args', message: 'path 不能为空。' };
+      const result = await mediaCall('similar', { path, limit: args['limit'], threshold: args['threshold'] });
+      if (result?.ok !== true) return result;
+      const rows = Array.isArray(result.items) ? result.items : [];
+      const lines = rows.map((each) => `${each.score.toFixed(3)}  ${each.path}${each.note ? ` / ${each.note}` : ''}`);
+      return {
+        ok: true,
+        count: rows.length,
+        items: lines.length === 0 ? '（库里没有像的）' : lines.join('\n')
+      };
+    },
+    presentCall: () => ({ type: 'text', text: '按图找图' })
+  }));
+
+  add(defineTool({
+    name: 'memory_media_index',
+    description: '把一批图算向量入库（CLIP，512 维 int8）。给文件或目录，已入过的按 sha256 跳过。慢：一张约 0.11 秒，几百张要几分钟，别在主会话里跑。',
+    parameters: {
+      path: { type: 'string', required: true, description: '图片文件或目录。' },
+      limit: { type: 'integer', description: '最多处理几张，0 = 不限。' },
+      source: { type: 'string', description: '来源标记，如 qq-bak / stickers。' }
+    },
+    output: { schema: { oneOf: [MEDIA_INDEX_SCHEMA, ERROR_SCHEMA] }, render: renderValue },
+    async execute(args, exec) {
+      if (exec.agent !== agent) return internalError();
+      const path = typeof args['path'] === 'string' ? args['path'].trim() : '';
+      if (path === '') return { code: 'invalid_args', message: 'path 不能为空。' };
+      return mediaCall('index', { path, limit: args['limit'], source: args['source'] });
+    },
+    presentCall: () => ({ type: 'text', text: '把图算向量入库' })
+  }));
+
+  add(defineTool({
+    name: 'memory_media_stat',
+    description: '媒体层现状：库里有多少张图、占多少字节、库文件在哪。',
+    parameters: {},
+    output: { schema: { oneOf: [MEDIA_STAT_SCHEMA, ERROR_SCHEMA] }, render: renderValue },
+    async execute(_args, exec) {
+      if (exec.agent !== agent) return internalError();
+      return mediaCall('stat', {});
+    },
+    presentCall: () => ({ type: 'text', text: '看媒体层现状' })
+  }));
+
+  add(defineTool({
+    name: 'memory_media_forget',
+    description: '从媒体库里删掉一张图（只删向量记录，不动原文件）。',
+    parameters: {
+      sha256: { type: 'string', required: true, description: '那张图的 sha256。' }
+    },
+    output: { schema: { oneOf: [MEDIA_FORGET_SCHEMA, ERROR_SCHEMA] }, render: renderValue },
+    async execute(args, exec) {
+      if (exec.agent !== agent) return internalError();
+      const sha256 = typeof args['sha256'] === 'string' ? args['sha256'].trim() : '';
+      if (sha256 === '') return { code: 'invalid_args', message: 'sha256 不能为空。' };
+      const removed = service.mediaForget(sha256);
+      return { ok: removed === true, removed: removed === true ? 1 : 0 };
+    },
+    presentCall: () => ({ type: 'text', text: '从媒体库删一张' })
   }));
 
   add(defineTool({

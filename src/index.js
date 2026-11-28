@@ -1,7 +1,7 @@
 /**
  * muri-memory —— 把记忆拆成一层一个模块。
  *
- * 九层：
+ * 十层：
  *   archive  原始流水：会话日志 / QQ 台账 / 日记，只读，谁都能查
  *   cards    提炼出来的卡片：本体读 engram，边存在自己的 links.db
  *   recall   检索：给 agent 用的查询入口，返回结果 + 还能往哪走
@@ -11,8 +11,9 @@
  *   inject   注入：每轮把命中的规则挂进系统提示，不靠我主动调工具
  *   persona  人设：读 <dataDir>/persona.md，每轮挂进系统提示（跟着记忆走，不跟着机器走）
  *   keeps    保留：平时不存原图，只有值得的事件才连原件一起留
+ *   media    媒体：给图片存 CLIP 向量，按图找图（不算缩略图，也不算原图）
  *
- * 前七层是记忆本身，后两层负责把东西送进上下文。
+ * 前七层是记忆本身，后三层负责把东西送进上下文 / 存不好用文字表达的部分。
  *
  * 层与层之间只通过接口通信：下面用 ctx.provide 把这几个服务挂出去，
  * 别的插件想用就 ctx.get('memory.archive') 之类，不必知道内部怎么实现。
@@ -29,6 +30,7 @@ import { createMaintain } from './maintain.js';
 import { createRules } from './rules.js';
 import { PERSONA_SECTION_NAME, PERSONA_SECTION_ORDER, createPersona } from './persona.js';
 import { createKeeps } from './keeps.js';
+import { createMedia } from './media.js';
 import { RULE_SECTION_NAME, RULE_SECTION_ORDER, recentMessageText } from './inject.js';
 import { registerMemoryTools } from './tools.js';
 
@@ -111,6 +113,16 @@ export async function apply(ctx) {
     log
   });
 
+  // ---- 媒体层 -------------------------------------------------------------
+  // 算向量不在这里做：宿主进程是 Electron 的 node，加载不了 onnxruntime（签名 Team ID 冲突），
+  // 向量由外面用 Python 算好交进来。这一层只管存取和按图找图。
+  const media = createMedia({ dbPath: config.media.dbPath, config: config.media, log });
+  try {
+    await media.open();
+  } catch (error) {
+    log('warn', `媒体层启动失败 ${error instanceof Error ? error.message : String(error)}`);
+  }
+
   // 对外只暴露这几件事，别的插件不用知道内部结构。
   ctx.provide('memory.archive', archive);
   ctx.provide('memory.cards', cards);
@@ -120,6 +132,7 @@ export async function apply(ctx) {
   ctx.provide('memory.rules', rules);
   ctx.provide('memory.persona', persona);
   ctx.provide('memory.keeps', keeps);
+  ctx.provide('memory.media', media);
 
   const service = {
     stat() {
@@ -131,6 +144,7 @@ export async function apply(ctx) {
         rules: rules.stat(),
         persona: persona.stat(),
         keeps: keeps.stat(),
+        media: media.stat(),
         dataDir: config.dataDir
       };
     },
@@ -189,6 +203,21 @@ export async function apply(ctx) {
     },
     keepForget(id) {
       return keeps.forget(id);
+    },
+    mediaPut(item) {
+      return media.put(item);
+    },
+    mediaGet(query) {
+      return media.get(query);
+    },
+    mediaSimilar(vector, options) {
+      return media.similar(vector, options);
+    },
+    mediaForget(sha256) {
+      return media.forget(sha256);
+    },
+    mediaStat() {
+      return media.stat();
     }
   };
 

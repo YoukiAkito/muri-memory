@@ -16,6 +16,7 @@ import { RULE_DEFAULTS, resolveRuleConfig } from './rules.js';
 import { INJECT_DEFAULTS, resolveInjectConfig } from './inject.js';
 import { PERSONA_DEFAULTS, resolvePersonaConfig } from './persona.js';
 import { KEEPS_DEFAULTS, resolveKeepsConfig } from './keeps.js';
+import { MEDIA_DEFAULTS, resolveMediaConfig } from './media.js';
 
 export const DEFAULT_CONFIG = {
   enabled: true,
@@ -54,7 +55,9 @@ export const DEFAULT_CONFIG = {
   /** 人设层：读 `<dataDir>/persona.md`，每轮挂进系统提示。字段见 persona.js。 */
   persona: { ...PERSONA_DEFAULTS },
   /** 保留层：值得的事件连原件一起留。字段说明见 keeps.js 的 KEEPS_DEFAULTS。 */
-  keeps: { ...KEEPS_DEFAULTS }
+  keeps: { ...KEEPS_DEFAULTS },
+  /** 媒体层：给图片存 CLIP 向量、按图找图。字段说明见 media.js 的 MEDIA_DEFAULTS。 */
+  media: { ...MEDIA_DEFAULTS }
 };
 
 function str(value, fallback) {
@@ -94,6 +97,7 @@ export function resolveConfig(input = {}) {
   const inject = section(file, 'inject');
   const persona = section(file, 'persona');
   const keeps = section(file, 'keeps');
+  const media = section(file, 'media');
 
   const dshHome = str(archive.dshHome, '') !== '' ? archive.dshHome : (str(env.DSH_HOME, '') || join(home, '.dsh'));
 
@@ -120,7 +124,8 @@ export function resolveConfig(input = {}) {
     rules: resolveRuleConfig(rules),
     inject: resolveInjectConfig(inject),
     persona: resolvePersonaConfig(persona),
-    keeps: resolveKeepsConfig(keeps)
+    keeps: resolveKeepsConfig(keeps),
+    media: resolveMediaConfig(media, dataDir)
   };
 }
 
