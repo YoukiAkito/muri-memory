@@ -33,7 +33,7 @@ const KEEP_SCHEMA = {
   additionalProperties: false,
   properties: {
     ok: { type: 'boolean', required: true },
-    item: { type: 'object' },
+    item: { type: 'object', additionalProperties: true },
     code: { type: 'string' },
     message: { type: 'string' }
   }

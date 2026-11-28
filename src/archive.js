@@ -27,8 +27,19 @@ export const DEFAULT_LIMIT = 200;
 const CACHE_FRESH_MS = 60_000;
 /** 缓存里只留最后这么多行。 */
 const TAIL_LINES = 20_000;
-/** 缓存文件超过这个大小就不落盘。 */
+/** 缓存文件超过这个大小就减少行数重截（可用 DSH_MEMORY_MAX_CACHE_BYTES 覆盖）。 */
 const MAX_CACHE_BYTES = 64 * 1024 * 1024;
+/** 减少行数重截时最少留多少行。 */
+const MIN_TAIL_LINES = 500;
+
+function maxCacheBytes() {
+  const raw = process.env.DSH_MEMORY_MAX_CACHE_BYTES;
+  if (typeof raw === 'string') {
+    const n = Number(raw.trim());
+    if (Number.isFinite(n) && n >= 1024 * 1024) return Math.floor(n);
+  }
+  return MAX_CACHE_BYTES;
+}
 /** zstd 命令行的常见落点（宿主进程的 PATH 往往只有 /usr/bin:/bin）。 */
 const ZSTD_CANDIDATES = ['/opt/homebrew/bin/zstd', '/usr/local/bin/zstd', '/usr/bin/zstd'];
 
@@ -211,9 +222,16 @@ export function materializeSessionLog(logFile, cacheDir, options = {}) {
 
   if (plain === null || plain.length === 0) return '';
 
-  const tail = tailLines(plain, tailCount);
-  if (tail.length > MAX_CACHE_BYTES) {
-    log?.('warn', `会话日志尾部 ${tail.length} 字节，超过上限，跳过`);
+  // 尾部太大就按行减半重截，最少留 MIN_TAIL_LINES 行；不再整份放弃。
+  const cap = maxCacheBytes();
+  let tail = tailLines(plain, tailCount);
+  let lines = tailCount;
+  while (tail.length > cap && lines > MIN_TAIL_LINES) {
+    lines = Math.max(MIN_TAIL_LINES, Math.floor(lines / 2));
+    tail = tailLines(plain, lines);
+  }
+  if (tail.length > cap) {
+    log?.('warn', `会话日志尾部 ${tail.length} 字节，超过上限 ${cap}，跳过`);
     return '';
   }
 
